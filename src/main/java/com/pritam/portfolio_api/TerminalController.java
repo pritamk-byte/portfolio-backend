@@ -4,47 +4,75 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api/terminal")
-@CrossOrigin(origins = "https://portfolio-frontend-vert-alpha.vercel.app") // <-- Put your ACTUAL Vercel URL here!
+@CrossOrigin(origins = "https://portfolio-frontend-vert-alpha.vercel.app")
 public class TerminalController {
 
-    // 1. Inject the Repository
+    private static final Pattern SENSITIVE_PATTERN = Pattern.compile(
+        "(?i)(password|passwd|secret|token|api[_-]?key|authorization|bearer|jdbc:|mongodb\\+srv://|postgres://)"
+    );
+
     private final TerminalLogRepository logRepository;
 
     public TerminalController(TerminalLogRepository logRepository) {
         this.logRepository = logRepository;
     }
 
-    // --- NEW GET ENDPOINT ---
     @GetMapping("/history")
-    public ResponseEntity<List<TerminalLog>> getTerminalHistory() {
-        // Fetch the newest 20 logs from PostgreSQL
-        List<TerminalLog> recentLogs = logRepository.findTop20ByOrderByTimestampDesc();
-        return ResponseEntity.ok(recentLogs);
+    public ResponseEntity<List<Map<String, Object>>> getTerminalHistory() {
+        List<Map<String, Object>> safeLogs = logRepository.findTop20ByOrderByTimestampDesc().stream()
+            .filter(log -> log.getCommand() != null && !SENSITIVE_PATTERN.matcher(log.getCommand()).find())
+            .map(log -> Map.<String, Object>of(
+                "id", log.getId(),
+                "command", sanitizeForDisplay(log.getCommand(), 80),
+                "response", sanitizeForDisplay(log.getResponse(), 240),
+                "timestamp", log.getTimestamp()
+            ))
+            .toList();
+        return ResponseEntity.ok(safeLogs);
     }
 
     @PostMapping("/execute")
-    public ResponseEntity<String> executeCommand(@RequestBody Map<String, String> payload) {
-        String command = payload.getOrDefault("command", "").trim().toLowerCase();
+    public ResponseEntity<String> executeCommand(@RequestBody(required = false) Map<String, String> payload) {
+        if (payload == null) {
+            return ResponseEntity.badRequest().body("Invalid payload.");
+        }
+        String rawCommand = payload.getOrDefault("command", "").trim();
+        if (rawCommand.length() > 120) {
+            return ResponseEntity.badRequest().body("Command exceeds maximum length.");
+        }
+
+        String command = rawCommand.toLowerCase();
+        if (SENSITIVE_PATTERN.matcher(command).find()) {
+            return ResponseEntity.badRequest().body("Command rejected: potential credential input is not permitted.");
+        }
 
         String response = switch (command) {
             case "help" -> "Available commands: status, whoami, skills --core, clear";
             case "status" -> "System Online. 3D Engine Active. Database connection established.";
             case "whoami" -> "Pritam - Software Engineer bridging complex computational logic with raw visual aesthetics.";
             case "skills --core" -> "Java, Spring Boot, SQL Database Management, Data Manipulation (Pandas/DSA). HackerRank 5-Star Rating.";
-            case "sudo root" -> "ACCESS GRANTED. System Override Successful. \n\nDirect comms line opened: your.email@example.com \nGitHub: github.com/yourusername \n\n[ Achievement Unlocked: Beat the OS ]";
             case "" -> "";
-            default -> "Command not found: " + command + ". Type 'help' for available commands.";
+            default -> "Command not found. Type 'help' for available commands.";
         };
 
-        // 2. Save the interaction to the PostgreSQL Database
         if (!command.isEmpty()) {
             TerminalLog log = new TerminalLog(command, response);
             logRepository.save(log);
         }
 
         return ResponseEntity.ok(response);
+    }
+
+    private static String sanitizeForDisplay(String value, int maxLen) {
+        if (value == null) return "";
+        String cleaned = value.replaceAll("[\\r\\n]+", " ").trim();
+        if (SENSITIVE_PATTERN.matcher(cleaned).find()) {
+            return "[REDACTED]";
+        }
+        return cleaned.length() > maxLen ? cleaned.substring(0, maxLen) : cleaned;
     }
 }
